@@ -1,0 +1,88 @@
+public class CreateM365GroupQueueable implements Queueable, Database.AllowsCallouts {
+    // The person who should always land on a newly-created Teams channel (as
+    // an M365 Group member — Edit access on the SharePoint library follows
+    // automatically from that) and on the Opportunity's Salesforce team.
+    private static final String ADDITIONAL_MEMBER_EMAIL = 'valerio.bruschi@climate-kic.org';
+
+    private List<OpportunityTriggerHandler.TeamsProvisioningRequest> requests;
+    public CreateM365GroupQueueable(List<OpportunityTriggerHandler.TeamsProvisioningRequest> requests) {
+        this.requests = requests;
+    }
+
+    public void execute(QueueableContext ctx) {
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> readyForTeam =
+            new List<OpportunityTriggerHandler.TeamsProvisioningRequest>();
+        List<Integration_Log__c> logs = new List<Integration_Log__c>();
+        List<OpportunityTeamMember> teamMembers = new List<OpportunityTeamMember>();
+
+        Id additionalMemberUserId;
+        for (User u : [SELECT Id FROM User WHERE Email = :ADDITIONAL_MEMBER_EMAIL LIMIT 1]) {
+            additionalMemberUserId = u.Id;
+        }
+
+        String additionalMemberAadId;
+        try {
+            additionalMemberAadId = GraphApiService.getUserIdByEmail(ADDITIONAL_MEMBER_EMAIL);
+        } catch (Exception e) {
+            additionalMemberAadId = null;
+        }
+        if (additionalMemberAadId == null) {
+            logs.add(IntegrationLogger.build(null,
+                'Could not resolve Azure AD user for required additional member ' + ADDITIONAL_MEMBER_EMAIL
+                    + ' — groups in this run were created without them.',
+                'Warning', null, null, null));
+        }
+        if (additionalMemberUserId == null) {
+            logs.add(IntegrationLogger.build(null,
+                'No Salesforce User found for ' + ADDITIONAL_MEMBER_EMAIL
+                    + ' — they were not added to Opportunity Teams in this run.',
+                'Warning', null, null, null));
+        }
+
+        List<String> additionalMembers = additionalMemberAadId == null
+            ? new List<String>()
+            : new List<String>{ additionalMemberAadId };
+
+        for (OpportunityTriggerHandler.TeamsProvisioningRequest req : requests) {
+            try {
+                String ownerAadId = GraphApiService.getUserIdByEmail(req.ownerEmail);
+                if (ownerAadId == null) {
+                    logs.add(IntegrationLogger.build(req.opportunityId,
+                        'No Azure AD user found for email ' + req.ownerEmail,
+                        'Error', null, null, null));
+                    continue;
+                }
+                req.groupId = GraphApiService.createM365Group(
+                    req.opportunityName, req.opportunityId, ownerAadId, req.ownerEmail, additionalMembers);
+                readyForTeam.add(req);
+
+                if (additionalMemberUserId != null) {
+                    teamMembers.add(new OpportunityTeamMember(
+                        OpportunityId = req.opportunityId,
+                        UserId = additionalMemberUserId,
+                        OpportunityAccessLevel = 'Edit'
+                    ));
+                }
+            } catch (Exception e) {
+                logs.add(IntegrationLogger.build(req.opportunityId,
+                    'Group creation failed: ' + e.getMessage(), 'Error', null, null, null));
+            }
+        }
+
+        if (!teamMembers.isEmpty()) {
+            List<Database.SaveResult> teamMemberResults = Database.insert(teamMembers, false);
+            for (Integer idx = 0; idx < teamMemberResults.size(); idx++) {
+                if (!teamMemberResults[idx].isSuccess()) {
+                    logs.add(IntegrationLogger.build(teamMembers[idx].OpportunityId,
+                        'Failed to add ' + ADDITIONAL_MEMBER_EMAIL + ' as an Opportunity Team member: '
+                            + teamMemberResults[idx].getErrors()[0].getMessage(),
+                        'Warning', null, null, null));
+                }
+            }
+        }
+        if (!logs.isEmpty()) insert logs;
+        if (!readyForTeam.isEmpty() && !Test.isRunningTest()) {
+            System.enqueueJob(new ConvertGroupToTeamQueueable(readyForTeam, 1), 10);
+        }
+    }
+}
