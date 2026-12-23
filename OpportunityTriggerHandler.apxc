@@ -1,0 +1,78 @@
+public class OpportunityTriggerHandler {
+    // Resolved by DeveloperName rather than hardcoded Id, since RecordType
+    // Ids are not guaranteed to match between sandbox and production.
+    private static final Set<String> ELIGIBLE_RECORD_TYPE_DEVELOPER_NAMES = new Set<String>{
+        'Future_Funding', // Grants & Donations
+        'Paid_Services'   // Paid Services
+    };
+    private static final Set<Id> ELIGIBLE_RECORD_TYPE_IDS = resolveEligibleRecordTypeIds();
+    private static final String ELIGIBLE_STAGE = 'Opportunity Identification';
+    private static Set<Id> resolveEligibleRecordTypeIds() {
+        Set<Id> ids = new Set<Id>();
+        Map<String, Schema.RecordTypeInfo> infosByDeveloperName =
+            Schema.SObjectType.Opportunity.getRecordTypeInfosByDeveloperName();
+        for (String devName : ELIGIBLE_RECORD_TYPE_DEVELOPER_NAMES) {
+            Schema.RecordTypeInfo info = infosByDeveloperName.get(devName);
+            if (info != null) {
+                ids.add(info.getRecordTypeId());
+            }
+        }
+        return ids;
+    }
+    
+    public static void handleAfterInsert(List<Opportunity> newOpps) {
+        Set<Id> ownerIds = new Set<Id>();
+        for (Opportunity o : newOpps) {
+            if (isEligible(o)) {
+                ownerIds.add(o.OwnerId);
+            }
+        }
+        if (ownerIds.isEmpty()) {
+            return;
+        }
+
+        Map<Id, User> ownerMap = new Map<Id, User>(
+            [SELECT Id, Email,FirstName FROM User WHERE Id IN :ownerIds]
+        );
+
+        List<TeamsProvisioningRequest> requests = new List<TeamsProvisioningRequest>();
+        for (Opportunity o : newOpps) {
+            if (!isEligible(o)) {
+                continue;
+            }
+            User owner = ownerMap.get(o.OwnerId);
+            if (owner != null && String.isNotBlank(owner.Email)) {
+                requests.add(new TeamsProvisioningRequest(o.Id, o.Name, owner.Email, owner.FirstName, o.Opportunity_Number__c));
+            }
+        }
+        if (!requests.isEmpty()) {
+            System.enqueueJob(new CreateM365GroupQueueable(requests));
+        }
+    }
+    
+
+	public static Boolean isEligible(Opportunity o) {
+        return ELIGIBLE_RECORD_TYPE_IDS.contains(o.RecordTypeId)
+            && o.StageName == ELIGIBLE_STAGE;
+    }
+
+    public class TeamsProvisioningRequest {
+        public Id opportunityId;
+        public String opportunityName;
+        public String ownerEmail;
+        public String ownerFirstName;
+        public String groupId;
+        public String OpportunityNumber;
+        public String deepLink;
+        public String desktopDeepLink;
+        
+
+        public TeamsProvisioningRequest(Id oppId, String name, String email, String ownerFirstName, String OpportunityNumber) {
+            this.opportunityId = oppId;
+            this.opportunityName = name;
+            this.ownerEmail = email;
+            this.ownerFirstName = ownerFirstName;
+            this.OpportunityNumber = OpportunityNumber;
+        }
+    }
+}
