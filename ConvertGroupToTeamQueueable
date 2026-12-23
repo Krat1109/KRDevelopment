@@ -1,0 +1,168 @@
+public class ConvertGroupToTeamQueueable implements Queueable, Database.AllowsCallouts {
+    private static final Integer MAX_ATTEMPTS = 4;
+    // Notified by plain email the moment the Teams link lands — no Salesforce
+    // User, never added to the M365 Group.
+    private static final String NOTIFY_ONLY_EMAIL = 'gilda.kemper@climate-kic.org';
+    private static final String FOLDER_STRUCTURE_URL =
+        'https://eitclimatekic.sharepoint.com/:u:/r/sites/PMO2/SitePages/Home%20(New%20November%202025).aspx?d=w1d6502ed3a0e4ea6912c225edafe0354&csf=1&web=1&e=JRx4CD';
+    
+    private List<OpportunityTriggerHandler.TeamsProvisioningRequest> requests;
+    private Integer attempt;
+	
+    // Requests that already converted successfully earlier in this same
+    // batch, carried forward until any still-retrying siblings are resolved —
+    // see the note at the bottom of execute() for why.
+    private List<OpportunityTriggerHandler.TeamsProvisioningRequest> alreadySucceeded;
+    
+    public ConvertGroupToTeamQueueable(
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> requests, Integer attempt) {
+        this(requests, attempt, new List<OpportunityTriggerHandler.TeamsProvisioningRequest>());
+    }
+
+    public ConvertGroupToTeamQueueable(
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> requests, Integer attempt,
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> alreadySucceeded) {
+        this.requests = requests;
+        this.attempt = attempt;
+        this.alreadySucceeded = alreadySucceeded;
+    }
+
+    public void execute(QueueableContext ctx) {
+        List<Opportunity> updates = new List<Opportunity>();
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> retry =
+            new List<OpportunityTriggerHandler.TeamsProvisioningRequest>();
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> succeeded =
+            new List<OpportunityTriggerHandler.TeamsProvisioningRequest>(alreadySucceeded);
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> newlySucceeded =
+            new List<OpportunityTriggerHandler.TeamsProvisioningRequest>();
+        List<Integration_Log__c> logs = new List<Integration_Log__c>();
+
+        for (OpportunityTriggerHandler.TeamsProvisioningRequest req : requests) {
+            try {
+                GraphApiService.convertGroupToTeam(req.groupId);
+
+                // Safe fallback links, available immediately. The channel
+                // itself usually isn't queryable the instant conversion
+                // returns 202, so upgrading to a channel-specific link is
+                // handled separately — with its own retry/backoff — by
+                // ResolveTeamChannelLinkQueueable, enqueued below once every
+                // request in this batch has resolved one way or another.
+                req.deepLink = 'https://teams.microsoft.com/l/team/' + req.groupId;
+                req.desktopDeepLink = 'msteams://teams.microsoft.com/l/team/' + req.groupId;
+
+                updates.add(new Opportunity(
+                    Id = req.opportunityId,
+                    Team_Group_ID__c = req.groupId,
+                    Team_DeepLink__c = req.deepLink,
+                    Team_DeepLink_Desktop__c = req.desktopDeepLink,
+                    Team_Provisioning_Status__c = 'Team Created'
+                ));
+                succeeded.add(req);
+                newlySucceeded.add(req);
+            } catch (GraphApiService.GraphNotReadyException e) {
+                if (attempt < MAX_ATTEMPTS) {
+                    retry.add(req);
+                } else {
+                   logs.add(IntegrationLogger.build(req.opportunityId,
+                        'Gave up after ' + attempt + ' attempts: ' + e.getMessage(),
+                        'Error', attempt, null, null));
+                }
+            } catch (System.CalloutException e) {
+                if (attempt < MAX_ATTEMPTS) {
+                    retry.add(req);
+                } else {
+                    logs.add(IntegrationLogger.build(req.opportunityId,
+                        'Gave up after ' + attempt + ' attempts (callout error): ' + e.getMessage(),
+                        'Error', attempt, null, null));
+                }
+            } catch (Exception e) {
+               logs.add(IntegrationLogger.build(req.opportunityId,
+                    'Team conversion failed: ' + e.getMessage(), 'Error', attempt, null, null));
+            }
+        }
+
+        if (!updates.isEmpty()) update updates;
+
+        if (!newlySucceeded.isEmpty()) {
+            List<Messaging.SingleEmailMessage> notifyEmails = new List<Messaging.SingleEmailMessage>();
+            for (OpportunityTriggerHandler.TeamsProvisioningRequest req : newlySucceeded) {
+                String firstName = String.isNotBlank(req.ownerFirstName) ? req.ownerFirstName : 'there';
+                String safeFirstName = firstName.escapeHtml4();
+				String safeOppName = req.opportunityName.escapeHtml4();
+                String safeFolderUrl = FOLDER_STRUCTURE_URL.replace('&', '&amp;');
+
+                String htmlBody =
+                    '<p>Dear ' + safeFirstName + ',</p>'
+                    + '<p>In order to support knowledge and information sharing across the project lifecycle, '
+                    + 'a Teams &amp; SharePoint has been created for this opportunity, ' + safeOppName + '.</p>'
+                    + '<p>We ask that you use this Teams &amp; SharePoint to support continuity and access to '
+                    + 'information. Please drop your existing files into the appropriate folder. Feel free to '
+                    + 'create subfolders or new folders, but please adhere to the mandatory structure.</p>'
+                    + '<ul>'
+                    + '<li><b>Funder &amp; Client Reqs</b>: Everything that the funder/client publishes or sends '
+                    + 'that defines what we must deliver, by when, and under which rules.</li>'
+                    + '<li><b>Proposal &amp; Working Drafts</b>: Work done in pipeline, before submission, such as '
+                    + 'the written proposal, scoping documents, supporting estimates.</li>'
+                    + '<li><b>Submitted Proposals</b>: The locked, final version of what was sent, with proof of '
+                    + 'submission and the funder/client response.</li>'
+                    + '<li><b>Final Contracts</b>: Signed contracts/agreements and any paperwork that governs '
+                    + 'them, including amendments.</li>'
+                    + '<li><b>Impact Data</b>: Results and evidence of the work delivered, plus the final reports '
+                    + 'built from it.</li>'
+                    + '</ul>'
+                    + '<p>To learn more about folder/file keeping structure and how the Teams/SharePoint are '
+                    + 'used, visit the: <a href="' + safeFolderUrl + '">Business Operations SharePoint page.</a></p>'
+                    + '<p>Your friends at Business Operations PMO &amp; Digital Enablement</p>';
+
+                String plainBody =
+                    'Dear ' + firstName + ',\n\n'
+                    + 'In order to support knowledge and information sharing across the project lifecycle, a '
+                    + 'Teams & SharePoint has been created for this opportunity, ' + req.opportunityName + '.\n\n'
+                    + 'We ask that you use this Teams & SharePoint to support continuity and access to '
+                    + 'information. Please drop your existing files into the appropriate folder. Feel free to '
+                    + 'create subfolders or new folders, but please adhere to the mandatory structure.\n\n'
+                    + '- Funder & Client Reqs: Everything that the funder/client publishes or sends that defines '
+                    + 'what we must deliver, by when, and under which rules.\n'
+                    + '- Proposal & Working Drafts: Work done in pipeline, before submission, such as the '
+                    + 'written proposal, scoping documents, supporting estimates.\n'
+                    + '- Submitted Proposals: The locked, final version of what was sent, with proof of '
+                    + 'submission and the funder/client response.\n'
+                    + '- Final Contracts: Signed contracts/agreements and any paperwork that governs them, '
+                    + 'including amendments.\n'
+                    + '- Impact Data: Results and evidence of the work delivered, plus the final reports built '
+                    + 'from it.\n\n'
+                    + 'To learn more about folder/file keeping structure and how the Teams/SharePoint are used, '
+                    + 'visit the Business Operations SharePoint page: ' + FOLDER_STRUCTURE_URL + '\n\n'
+                    + 'Your friends at Business Operations PMO & Digital Enablement';
+
+                Messaging.SingleEmailMessage mail = new Messaging.SingleEmailMessage();
+               // mail.setToAddresses(new List<String>{ req.ownerEmail, NOTIFY_ONLY_EMAIL });
+               mail.setToAddresses(new List<String>{ NOTIFY_ONLY_EMAIL });
+                mail.setSubject('Teams & SharePoint created: ' + req.opportunityName);
+                mail.setHtmlBody(htmlBody);
+                mail.setPlainTextBody(plainBody);
+                mail.setSaveAsActivity(false);
+                notifyEmails.add(mail);
+            }
+            try {
+                Messaging.sendEmail(notifyEmails, false);
+            } catch (Exception e) {
+                logs.add(IntegrationLogger.build(null,
+                    'Failed to send Teams-created notification: ' + e.getMessage(),
+                    'Warning', null, null, null));
+            }
+        }
+
+        if (!logs.isEmpty()) insert logs;
+
+        if (!retry.isEmpty() && !Test.isRunningTest()) {
+            System.enqueueJob(new ConvertGroupToTeamQueueable(retry, attempt + 1, succeeded), 5);
+        } else if (!succeeded.isEmpty() && !Test.isRunningTest()) {
+            // Hand off to the deep-link upgrade stage first; it enqueues
+            // ProvisionDocumentLibraryQueueable itself once it's done,
+            // whether the upgrade succeeded or it gave up and kept the
+            // fallback link set above.
+            System.enqueueJob(new ResolveTeamChannelLinkQueueable(succeeded, 1), 2);
+        }
+    }
+}
