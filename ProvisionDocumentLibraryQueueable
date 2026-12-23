@@ -1,0 +1,101 @@
+public class ProvisionDocumentLibraryQueueable implements Queueable, Database.AllowsCallouts {
+    private static final Integer MAX_ATTEMPTS = 4;
+    // Worst case per record: drive lookup (1) + column lookup (1) + up to 4
+    // fallback column creates + 4 folder creates + 4 metadata sets = ~14.
+    // Rather than guess how many records fit in one execution (a fixed count
+    // assumes an average cost that a freshly-provisioned batch can blow past
+    // — which is exactly what happened), check the real remaining callout
+    // budget before starting each record and stop early if there isn't
+    // enough headroom for a worst-case one. This is the safer pattern:
+    // Salesforce's own guidance is not to rely on catching "Too many
+    // callouts" after the fact, but to check Limits.getCallouts() before
+    // spending the budget.
+    private static final Integer CALLOUT_SAFETY_MARGIN = 30;
+
+    private static final List<String> FOLDER_NAMES = new List<String>{
+        'Funder & Client Reqs', 'Proposal & Working Drafts', 'Submitted Proposals', 'Final Contracts', 'Impact Data'
+    };
+
+    private List<OpportunityTriggerHandler.TeamsProvisioningRequest> requests;
+    private Integer attempt;
+
+    public ProvisionDocumentLibraryQueueable(
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> requests, Integer attempt) {
+        this.requests = requests;
+        this.attempt = attempt;
+    }
+
+    public void execute(QueueableContext ctx) {
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> overflow =
+            new List<OpportunityTriggerHandler.TeamsProvisioningRequest>();
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> retry =
+            new List<OpportunityTriggerHandler.TeamsProvisioningRequest>();
+        List<Integration_Log__c> logs = new List<Integration_Log__c>();
+
+        Integer i = 0;
+        for (; i < requests.size(); i++) {
+            // Bail out BEFORE starting a new record if there isn't enough
+            // callout budget left for even its worst case. Everything from
+            // this point on is carried forward untouched, not retried.
+            if (Limits.getLimitCallouts() - Limits.getCallouts() < CALLOUT_SAFETY_MARGIN) {
+                break;
+            }
+
+            OpportunityTriggerHandler.TeamsProvisioningRequest req = requests[i];
+            try {
+                String driveId = GraphApiService.getGroupDriveId(req.groupId);
+
+                List<String> rawColumns = new List<String>();
+                Map<String, String> colMap = GraphApiService.getColumnNamesByDisplayName(driveId, rawColumns);
+                logs.add(IntegrationLogger.build(req.opportunityId,
+                    'Diagnostic: columns seen on drive ' + driveId + ' (internalName | displayName): '
+                        + (rawColumns.isEmpty() ? '(none returned)' : String.join(rawColumns, '  ||  ')),
+                    'Warning', attempt, null, null));
+
+                String opportunityNumberCol = colMap.get(GraphApiService.normalizeLabel('Opportunity Number'));
+                if (opportunityNumberCol == null) {
+                    logs.add(IntegrationLogger.build(req.opportunityId,
+                        'Column "Opportunity Number" not found on template — creating fallback column.',
+                        'Warning', attempt, null, null));
+                    GraphApiService.createTextColumn(driveId, 'OpportunityNumber', 'Opportunity Number');
+                    opportunityNumberCol = 'OpportunityNumber';
+                }
+
+                Map<String, Object> metadata = new Map<String, Object>{
+                    opportunityNumberCol => req.opportunityNumber
+                };
+
+                for (String folderName : FOLDER_NAMES) {
+                    String folderId = GraphApiService.createFolder(driveId, folderName);
+                    GraphApiService.setFolderMetadata(driveId, folderId, metadata);
+                }
+            } catch (GraphApiService.GraphNotReadyException e) {
+                if (attempt < MAX_ATTEMPTS) {
+                    retry.add(req);
+                } else {
+                    logs.add(IntegrationLogger.build(req.opportunityId,
+                        'Gave up on document library provisioning after ' + attempt + ' attempts: ' + e.getMessage(),
+                        'Error', attempt, null, null));
+                }
+            } catch (Exception e) {
+                logs.add(IntegrationLogger.build(req.opportunityId,
+                    'Document library provisioning failed: ' + e.getMessage(), 'Error', attempt, null, null));
+            }
+        }
+
+        // Everything from index i onward was never attempted this execution.
+        for (Integer j = i; j < requests.size(); j++) {
+            overflow.add(requests[j]);
+        }
+
+        if (!logs.isEmpty()) insert logs;
+
+        List<OpportunityTriggerHandler.TeamsProvisioningRequest> nextBatch =
+            new List<OpportunityTriggerHandler.TeamsProvisioningRequest>(overflow);
+        nextBatch.addAll(retry);
+        Integer nextAttempt = retry.isEmpty() ? attempt : attempt + 1;
+        if (!nextBatch.isEmpty() && !Test.isRunningTest()) {
+            System.enqueueJob(new ProvisionDocumentLibraryQueueable(nextBatch, nextAttempt), 5);
+        }
+    }
+}
