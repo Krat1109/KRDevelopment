@@ -1,0 +1,39 @@
+@isTest
+public class GraphApiCalloutMock implements HttpCalloutMock {
+    // Queued responses per endpoint-matching substring, popped in order;
+    // falls back to a single default 200 response if nothing is queued for
+    // a given pattern, so simple tests don't need to configure every call.
+    private Map<String, List<HttpResponse>> queuedByPattern = new Map<String, List<HttpResponse>>();
+    private HttpResponse defaultResponse;
+
+    public GraphApiCalloutMock() {
+        this.defaultResponse = response(200, '{}');
+    }
+
+    public GraphApiCalloutMock queue(String urlPattern, HttpResponse res) {
+        if (!queuedByPattern.containsKey(urlPattern)) {
+            queuedByPattern.put(urlPattern, new List<HttpResponse>());
+        }
+        queuedByPattern.get(urlPattern).add(res);
+        return this;
+    }
+
+    public HttpResponse respond(HttpRequest req) {
+        for (String pattern : queuedByPattern.keySet()) {
+            if (req.getEndpoint().contains(pattern)) {
+                List<HttpResponse> queued = queuedByPattern.get(pattern);
+                if (!queued.isEmpty()) {
+                    return queued.remove(0);
+                }
+            }
+        }
+        return defaultResponse;
+    }
+
+    public static HttpResponse response(Integer statusCode, String body) {
+        HttpResponse res = new HttpResponse();
+        res.setStatusCode(statusCode);
+        res.setBody(body);
+        return res;
+    }
+}
